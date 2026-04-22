@@ -19,6 +19,15 @@ class StageController:
     def origin_all(self):
         return self._write("H:" + ",".join(["1"] * 8))
 
+    def origin_axis(self, axis_index):
+        payload = ["0"] * len(self.positions)
+        payload[axis_index] = "1"
+        self.positions[axis_index] = 0
+        return self._write("H:" + ",".join(payload))
+
+    def set_speed(self, axis_index, slow, fast, rate):
+        return self._write(f"D:{axis_index},{int(slow)},{int(fast)},{int(rate)}")
+
     def move_abs(self, axis_index, value):
         self.positions[axis_index] = int(value)
         payload = ",".join(str(v) for v in self.positions)

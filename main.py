@@ -1,11 +1,20 @@
+import json
 import os
 import shutil
 import time
 from datetime import datetime
+from typing import Callable
 
 import matplotlib.pyplot as plt
 
-from config import AxisSearchConfig, R_AXIS, X_AXIS, Y_AXIS
+from config import (
+    DEFAULT_ACTIONS_PATH,
+    DEFAULT_AXIS_CONFIG_PATH,
+    AxisConfig,
+    ensure_default_files,
+    load_actions,
+    load_axis_config,
+)
 from opm import MAP300_OPM, PowerMonitor
 from stage import StageController
 
@@ -20,10 +29,10 @@ def wait_for_power(monitor, timeout_s=5.0):
     raise RuntimeError("Power monitor timeout")
 
 
-def search_peak_1d(stage, monitor, cfg: AxisSearchConfig):
+def search_peak_1d(stage, monitor, cfg: AxisConfig, power_timeout_s=5.0):
     current_pos = stage.positions[cfg.axis_index]
     best_pos = current_pos
-    best_power = wait_for_power(monitor)
+    best_power = wait_for_power(monitor, timeout_s=power_timeout_s)
     prev_power = best_power
     direction = 1
     step = cfg.step
@@ -38,9 +47,10 @@ def search_peak_1d(stage, monitor, cfg: AxisSearchConfig):
         if next_pos < 0:
             print(f"[{cfg.name}] next pos < 0, stop and keep best pos={best_pos}")
             break
+
         stage.move_abs(cfg.axis_index, next_pos)
         time.sleep(cfg.settle_s)
-        pwr = wait_for_power(monitor)
+        pwr = wait_for_power(monitor, timeout_s=power_timeout_s)
         delta = pwr - prev_power
         disp_nm = next_pos * cfg.unit_nm
         samples.append((disp_nm, pwr))
@@ -68,7 +78,7 @@ def search_peak_1d(stage, monitor, cfg: AxisSearchConfig):
 
     stage.move_abs(cfg.axis_index, best_pos)
     time.sleep(cfg.settle_s)
-    final_pwr = wait_for_power(monitor)
+    final_pwr = wait_for_power(monitor, timeout_s=power_timeout_s)
     print(
         f"[{cfg.name}] best pos={best_pos} best_power={best_power} "
         f"power_at_best_pos={final_pwr}"
@@ -76,13 +86,152 @@ def search_peak_1d(stage, monitor, cfg: AxisSearchConfig):
     return best_pos, best_power, samples
 
 
-def main():
-    opm_ip = "169.254.212.108"
-    opm_port = 8203
-    opm_device = 1
+def apply_axis_speed(stage, axis_cfg: AxisConfig):
+    print(
+        f"[{axis_cfg.name}] set speed S={axis_cfg.speed_s} "
+        f"F={axis_cfg.speed_f} R={axis_cfg.speed_r}"
+    )
+    stage.set_speed(
+        axis_cfg.axis_index,
+        axis_cfg.speed_s,
+        axis_cfg.speed_f,
+        axis_cfg.speed_r,
+    )
 
-    stage_port = "COM3"
-    stage_baud = 38400
+
+def execute_home_axis(stage, axis_cfg: AxisConfig, delay_s: float):
+    apply_axis_speed(stage, axis_cfg)
+    print(
+        f"[{axis_cfg.name}] home axis index={axis_cfg.axis_index}, "
+        f"zero_point={axis_cfg.zero_point}, delay_s={delay_s}"
+    )
+    stage.origin_axis(axis_cfg.axis_index)
+    if delay_s > 0:
+        time.sleep(delay_s)
+    stage.move_abs(axis_cfg.axis_index, axis_cfg.zero_point)
+    time.sleep(axis_cfg.settle_s)
+    return {
+        "axis": axis_cfg.name,
+        "axis_index": axis_cfg.axis_index,
+        "zero_point": axis_cfg.zero_point,
+        "delay_s": delay_s,
+        "final_position": stage.positions[axis_cfg.axis_index],
+    }
+
+
+def execute_move_axis_once(stage, axis_cfg: AxisConfig, value: int):
+    apply_axis_speed(stage, axis_cfg)
+    print(f"[{axis_cfg.name}] move axis index={axis_cfg.axis_index} -> {value}")
+    stage.move_abs(axis_cfg.axis_index, value)
+    time.sleep(axis_cfg.settle_s)
+    return {
+        "axis": axis_cfg.name,
+        "axis_index": axis_cfg.axis_index,
+        "target_value": value,
+        "final_position": stage.positions[axis_cfg.axis_index],
+    }
+
+
+def save_search_plot(run_dir, axis_name, samples, unit_nm):
+    if not samples:
+        return None
+
+    x_values_nm, power_values = zip(*samples)
+    x_label = "Displacement (nm)"
+    plot_x_values = x_values_nm
+
+    if unit_nm >= 5:
+        x_label = "Displacement (um)"
+        plot_x_values = [value / 1000.0 for value in x_values_nm]
+
+    fig, ax = plt.subplots(1, 1, figsize=(8, 4.5))
+    ax.plot(plot_x_values, power_values, color="C0")
+    ax.set_title(axis_name)
+    ax.set_xlabel(x_label)
+    ax.set_ylabel("Power (dBm)")
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+
+    safe_name = axis_name.replace("/", "_")
+    output_path = os.path.join(run_dir, f"{safe_name}_power_curve.png")
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+    return output_path
+
+
+def get_axis_map(axes: list[AxisConfig]):
+    return {axis.name: axis for axis in axes}
+
+
+def require_axis(axis_map, axis_name: str) -> AxisConfig:
+    if axis_name not in axis_map:
+        raise KeyError(f"Unknown axis name: {axis_name}")
+    return axis_map[axis_name]
+
+
+def handle_home_axis(action, stage, monitor, axis_cfg, power_timeout_s, run_dir):
+    return execute_home_axis(stage, axis_cfg, float(action.get("delay_s", 0)))
+
+
+def handle_search_peak(action, stage, monitor, axis_cfg, power_timeout_s, run_dir):
+    apply_axis_speed(stage, axis_cfg)
+    best_pos, best_power, samples = search_peak_1d(
+        stage, monitor, axis_cfg, power_timeout_s=power_timeout_s
+    )
+    plot_path = save_search_plot(run_dir, axis_cfg.name, samples, axis_cfg.unit_nm)
+    return {
+        "axis": axis_cfg.name,
+        "axis_index": axis_cfg.axis_index,
+        "best_pos": best_pos,
+        "best_power": best_power,
+        "sample_count": len(samples),
+        "plot_path": plot_path,
+        "samples": [
+            {"displacement_nm": disp_nm, "power_dbm": power}
+            for disp_nm, power in samples
+        ],
+    }
+
+
+def handle_move_axis_once(action, stage, monitor, axis_cfg, power_timeout_s, run_dir):
+    if "value" not in action:
+        raise KeyError(f"Action {action.get('name', 'move_axis_once')} requires 'value'")
+    return execute_move_axis_once(stage, axis_cfg, int(action["value"]))
+
+
+ACTION_HANDLERS: dict[str, Callable] = {
+    "home_axis": handle_home_axis,
+    "search_peak": handle_search_peak,
+    "move_axis_once": handle_move_axis_once,
+}
+
+
+def execute_action(action, stage, monitor, axis_map, power_timeout_s, run_dir):
+    action_name = action.get("name", action.get("action_code", "unnamed_action"))
+    action_code = action["action_code"]
+    axis_name = action.get("axis")
+    axis_cfg = require_axis(axis_map, axis_name) if axis_name else None
+
+    print(f"Executing action: {action_name} ({action_code})")
+
+    handler = ACTION_HANDLERS.get(action_code)
+    if handler is None:
+        raise ValueError(f"Unsupported action code: {action_code}")
+    result = handler(action, stage, monitor, axis_cfg, power_timeout_s, run_dir)
+
+    action_result = {
+        "name": action_name,
+        "action_code": action_code,
+        "result": result,
+    }
+    return action_result
+
+
+def main():
+    ensure_default_files()
+    app_cfg, axes = load_axis_config(DEFAULT_AXIS_CONFIG_PATH)
+    actions = load_actions(DEFAULT_ACTIONS_PATH)
+    axis_map = get_axis_map(axes)
 
     opm = None
     stage = None
@@ -90,89 +239,87 @@ def main():
 
     try:
         print("Connecting OPM...")
-        opm = MAP300_OPM(opm_ip, opm_port, timeout=5)
+        opm = MAP300_OPM(app_cfg.opm_ip, app_cfg.opm_port, timeout=app_cfg.power_timeout_s)
         print(f"OPM IDN: {opm.query('*IDN?')}")
         opm.write(":SENS:POW:ATIM 0.1")
 
         print("Connecting stage...")
-        stage = StageController(stage_port, baud=stage_baud, timeout=5)
+        stage = StageController(
+            app_cfg.stage_port, baud=app_cfg.stage_baud, timeout=app_cfg.power_timeout_s
+        )
 
-        monitor = PowerMonitor(opm, device=opm_device, interval_s=0.2)
+        monitor = PowerMonitor(
+            opm, device=app_cfg.opm_device, interval_s=app_cfg.monitor_interval_s
+        )
         monitor.start()
 
-        print("Origin all axes...")
-        stage.origin_all()
-        time.sleep(5.0)
+        if app_cfg.origin_all_on_startup:
+            print("Origin all axes...")
+            stage.origin_all()
+            time.sleep(app_cfg.startup_origin_delay_s)
 
-        start_power = wait_for_power(monitor)
+        start_power = wait_for_power(monitor, timeout_s=app_cfg.power_timeout_s)
 
         run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = os.path.join(os.getcwd(), run_ts)
         os.makedirs(run_dir, exist_ok=True)
-        shutil.copy("config.py", os.path.join(run_dir, "config.py"))
+        shutil.copy(DEFAULT_AXIS_CONFIG_PATH, os.path.join(run_dir, DEFAULT_AXIS_CONFIG_PATH.name))
+        shutil.copy(DEFAULT_ACTIONS_PATH, os.path.join(run_dir, DEFAULT_ACTIONS_PATH.name))
 
-        x_pos, x_best, x_samples = search_peak_1d(stage, monitor, X_AXIS)
-        y_pos, y_best, y_samples = search_peak_1d(stage, monitor, Y_AXIS)
-        r_pos, r_best, r_samples = search_peak_1d(stage, monitor, R_AXIS)
+        action_results = []
+        for action in actions:
+            action_results.append(
+                execute_action(
+                    action=action,
+                    stage=stage,
+                    monitor=monitor,
+                    axis_map=axis_map,
+                    power_timeout_s=app_cfg.power_timeout_s,
+                    run_dir=run_dir,
+                )
+            )
 
-        stage.move_abs(X_AXIS.axis_index, x_pos)
-        stage.move_abs(Y_AXIS.axis_index, y_pos)
-        stage.move_abs(R_AXIS.axis_index, r_pos)
-        time.sleep(max(X_AXIS.settle_s, Y_AXIS.settle_s, R_AXIS.settle_s))
+        end_power = wait_for_power(monitor, timeout_s=app_cfg.power_timeout_s)
+        delta_power = end_power - start_power
+
+        summary = {
+            "start_power_dbm": start_power,
+            "end_power_dbm": end_power,
+            "delta_power_db": delta_power,
+            "final_positions": {
+                axis_cfg.name: stage.positions[axis_cfg.axis_index] for axis_cfg in axes
+            },
+            "axes": [
+                {
+                    "name": axis_cfg.name,
+                    "axis_index": axis_cfg.axis_index,
+                    "zero_point": axis_cfg.zero_point,
+                    "speed_s": axis_cfg.speed_s,
+                    "speed_f": axis_cfg.speed_f,
+                    "speed_r": axis_cfg.speed_r,
+                }
+                for axis_cfg in axes
+            ],
+            "actions": action_results,
+        }
+
+        results_path = os.path.join(run_dir, "results.json")
+        with open(results_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
 
         print("Final positions:")
-        print(f"X (Axis2) = {x_pos} ({x_pos * X_AXIS.unit_nm:.2f} nm)")
-        print(f"Y (Axis3) = {y_pos} ({y_pos * Y_AXIS.unit_nm:.2f} nm)")
-        print(f"R (Axis1) = {r_pos}")
+        for axis_cfg in axes:
+            final_pos = stage.positions[axis_cfg.axis_index]
+            print(
+                f"{axis_cfg.name} = {final_pos} "
+                f"({final_pos * axis_cfg.unit_nm:.2f} nm)"
+            )
 
-        end_power = wait_for_power(monitor)
-        delta_power = end_power - start_power
         print(
             f"Power change: start={start_power:.3f} dBm, "
             f"end={end_power:.3f} dBm, delta={delta_power:.3f} dB"
         )
-        print(f"Power at final best positions: {end_power:.3f} dBm")
-
-        x_nm, x_pwr = zip(*x_samples)
-        y_nm, y_pwr = zip(*y_samples)
-        r_nm, r_pwr = zip(*r_samples)
-        x_um = [v / 1000.0 for v in x_nm]
-        y_um = [v / 1000.0 for v in y_nm]
-
-        fig, axes = plt.subplots(3, 1, figsize=(10, 9), sharex=False)
-        axes[0].plot(x_um, x_pwr, color="C0")
-        axes[0].set_title("X (Axis2)")
-        axes[0].set_xlabel("Displacement (um)")
-        axes[0].set_ylabel("Power (dBm)")
-        axes[0].grid(True, alpha=0.3)
-
-        axes[1].plot(y_um, y_pwr, color="C1")
-        axes[1].set_title("Y (Axis3)")
-        axes[1].set_xlabel("Displacement (um)")
-        axes[1].set_ylabel("Power (dBm)")
-        axes[1].grid(True, alpha=0.3)
-
-        axes[2].plot(r_nm, r_pwr, color="C2")
-        axes[2].set_title("R (Axis1)")
-        axes[2].set_xlabel("Displacement (nm)")
-        axes[2].set_ylabel("Power (dBm)")
-        axes[2].grid(True, alpha=0.3)
-
-        fig.suptitle("Power vs Displacement")
-        fig.tight_layout()
-        fig.savefig(os.path.join(run_dir, "power_vs_displacement.png"), dpi=150)
-
-        results_path = os.path.join(run_dir, "results.txt")
-        with open(results_path, "w", encoding="utf-8") as f:
-            f.write(f"start_power={start_power:.3f} dBm\n")
-            f.write(f"end_power={end_power:.3f} dBm\n")
-            f.write(f"delta_power={delta_power:.3f} dB\n")
-            f.write(f"x_pos={x_pos}\n")
-            f.write(f"x_best_power={x_best:.3f} dBm\n")
-            f.write(f"y_pos={y_pos}\n")
-            f.write(f"y_best_power={y_best:.3f} dBm\n")
-            f.write(f"r_pos={r_pos}\n")
-            f.write(f"r_best_power={r_best:.3f} dBm\n")
+        print(f"Results saved to: {results_path}")
 
     except Exception as exc:
         print(f"Error: {exc}")
